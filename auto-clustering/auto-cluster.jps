@@ -4,7 +4,7 @@ name: OpenSearch Stack
 id: opensearch
 logo: /images/logo.png
 
-baseUrl: https://raw.githubusercontent.com/jelastic-jps/opensearch-cluster/main/
+baseUrl: https://raw.githubusercontent.com/sych74/opensearch-cluster/JE-77488/
 
 targetNodes: none
 nodeGroupAlias:
@@ -22,6 +22,7 @@ globals:
   oSearchConfig: /etc/opensearch/opensearch.yml
   oSearchDashConfig: /etc/opensearch-dashboards/opensearch_dashboards.yml
   lstashPipelineConfig: /etc/logstash/conf.d/logstash-sample.conf
+  jcm: /usr/local/sbin/jcm
   protocol: https
   
 onInstall:
@@ -64,6 +65,14 @@ onAfterClone:
   - reInstallClusteringLogic
   
 onAfterServiceScaleOut[nosqldb]:
+- detectCertGeneration
+- if ('${globals.certGen}' == 'true'):
+  - setGlobals:
+      skipNodes: ''
+  - forEach(osnode:event.response.nodes):
+      setGlobals:
+        skipNodes: ${globals.skipNodes},${@osnode.id}
+  - ensureClusterCA
 - forEach(osnode:event.response.nodes):
     addNodeToCluster:
       nodeId: ${@osnode.id}
@@ -114,7 +123,7 @@ actions:
         resp = api.env.control.ExecCmdById('${env.name}', session, '${nodes.nosqldb.master.id}', toJSON([{ "command": "printf '%s' $(echo $RANDOM | md5sum) | cut -c 1-10", "params":""}]), true);
         if (resp.result != 0) return resp;
         var passwd = resp.responses[0].out;
-        resp = api.env.control.ExecCmdById('${env.name}', session, '${nodes.nosqldb.master.id}', toJSON([{ "command": "jem passwd set -p " + passwd, "params":""}]), true);
+        resp = api.env.control.ExecCmdById('${env.name}', session, '${nodes.nosqldb.master.id}', toJSON([{ "command": "jem passwd set -p " + passwd, "params":""}]), true, "root");
         if (resp.result != 0) return resp;
         var adminUrl = "${globals.protocol}://node${nodes.nosqldb.master.id}-${env.domain}:${globals.osport}";
         var title = "OpenSearch admin password was successfully reset for ${env.name}",
@@ -129,6 +138,7 @@ actions:
         message: OpenSearch admin password changed successfully. 
 
   clusterInit:
+    - detectCertGeneration
     - cmd[nosqldb]: |-
         sudo service opensearch stop;
         sed -ci -e 's/^discovery.seed_hosts:.*/discovery.seed_hosts: ["${nodes.nosqldb.master.address}"]/g' ${globals.oSearchConfig};
@@ -137,6 +147,8 @@ actions:
         sed -ci -e '/^discovery.type: single-node/d' ${globals.oSearchConfig};
         sed -ci -e 's/opensearch-master/node${nodes.nosqldb.master.id}/g' ${globals.oSearchConfig};
         echo 'cluster.initial_master_nodes: ["node${nodes.nosqldb.master.id}"]' >> ${globals.oSearchConfig};
+    - if ('${globals.certGen}' == 'true'):
+      - createClusterCA
     - startAndWait:
         nodeId: ${nodes.nosqldb.master.id}
     - cmd[${nodes.nosqldb.master.id}]: |-
@@ -170,9 +182,13 @@ actions:
         rm -rf /usr/share/opensearch/data/*;
         sed -ci -e '/^discovery.type.*single-node/d' ${globals.oSearchConfig};
         sed -ci -e 's/node.name:.*/node.name: node${this.nodeId}/g' ${globals.oSearchConfig};
+        sed -ci -e 's/^discovery.seed_hosts:.*/discovery.seed_hosts: ["${nodes.nosqldb.master.address}"]/g' ${globals.oSearchConfig};
       user: root
     - cmd[nosqldb]: |-
         sed -ci -e 's/discovery.seed_hosts: \[/discovery.seed_hosts: \[\"${this.nodeAddress}\",/' ${globals.oSearchConfig};
+    - if ('${globals.certGen}' == 'true'):
+      - issueNodeCert:
+          nodeId: ${this.nodeId}
     - startAndWait:
         nodeId: ${this.nodeId}
     - if ('${settings.is_logstash}' == 'true'):
@@ -217,6 +233,12 @@ actions:
           nodeAddress: ${@osnode.address}
   
   fixClusterAfterCloneOrMigration:
+    - if (${settings.clone:false}):
+      - detectCertGeneration
+      - if ('${globals.certGen}' == 'true'):
+        - setGlobals:
+            skipNodes: ''
+        - reissueClusterCA
     - cmd[nosqldb]: |-
         sed -ci -e 's/^discovery.seed_hosts:.*/discovery.seed_hosts: ["${nodes.nosqldb.master.address}"]/g' ${globals.oSearchConfig};
       user: root
@@ -284,6 +306,73 @@ actions:
   enableLogstashService:
     - cmd[lstash]: |-
         systemctl enable logstash.service
+      user: root
+
+  detectCertGeneration:
+    # Images that generate their own TLS material (generate-certs.sh) need a shared per-cluster CA;
+    # older images run with the demo certificates and need no certificate steps.
+    - cmd[${nodes.nosqldb.master.id}]: '[ -f /usr/share/opensearch/bin/generate-certs.sh ] && echo true || echo false'
+    - setGlobals:
+        certGen: ${response.out}
+    - if ('${globals.certGen}' == 'true'):
+      - cmd[nosqldb]: |-
+          set -e
+          url=$(printf '%s' '${baseUrl}' | sed 's|/*$|/scripts/jcm.sh|')
+          curl -fsSL "$url" -o ${globals.jcm}.new
+          chmod 700 ${globals.jcm}.new
+          mv -f ${globals.jcm}.new ${globals.jcm}
+        user: root
+
+  createClusterCA:
+    # New cluster CA on the master node: its key stays only there, the master node and admin
+    # certificates are re-issued with it.
+    - cmd[${nodes.nosqldb.master.id}]: ${globals.jcm} createClusterCA
+      user: root
+
+  ensureClusterCA:
+    # All nodes must trust one cluster CA whose key the master node keeps. Otherwise (a cluster set up
+    # without the shared CA, e.g. redeployed from an image without generate-certs.sh, a CA key lost on the
+    # master node, an unfinished re-issue) the CA is re-issued and the nodes restarted with it. globals.skipNodes: ids of the nodes not in the cluster yet (",id,id").
+    - setGlobals:
+        reissueCA: false
+    - cmd[${nodes.nosqldb.master.id}]: ${globals.jcm} checkClusterCA
+      user: root
+    - setGlobals:
+        clusterCA: ${response.out}
+    - if ('${globals.clusterCA}' == 'none'):
+      - setGlobals:
+          reissueCA: true
+    - else:
+      - forEach(osnode:nodes.nosqldb):
+        - if (${@osnode.id} != ${nodes.nosqldb.master.id} && '${globals.skipNodes},'.indexOf(',${@osnode.id},') == -1):
+          - cmd[${@osnode.id}]: ${globals.jcm} checkNodeCA ${globals.clusterCA}
+            user: root
+          - if ('${response.out}' != 'true'):
+            - setGlobals:
+                reissueCA: true
+    - if ('${globals.reissueCA}' == 'true'):
+      - reissueClusterCA
+      - api[nosqldb]: environment.control.RestartNodesByGroup
+
+  reissueClusterCA:
+    # New cluster CA on the master node, the certificates of the other nodes re-issued with it. The nodes
+    # keep the certificates they loaded until the caller restarts them: a failed step leaves the running
+    # cluster as it was, and the next ensureClusterCA repeats the re-issue. The nodes of globals.skipNodes
+    # get their certificates when they are added to the cluster.
+    - createClusterCA
+    - forEach(osnode:nodes.nosqldb):
+      - if (${@osnode.id} != ${nodes.nosqldb.master.id} && '${globals.skipNodes},'.indexOf(',${@osnode.id},') == -1):
+        - issueNodeCert:
+            nodeId: ${@osnode.id}
+
+  issueNodeCert:
+    # Node certificate signed by the cluster CA on the master node. The node key never leaves the node,
+    # the CSR and the signed certificate (with the CA and the cluster salt) travel as base64 values.
+    - cmd[${this.nodeId}]: ${globals.jcm} createNodeCsr
+      user: root
+    - cmd[${nodes.nosqldb.master.id}]: ${globals.jcm} signNodeCsr ${this.nodeId} ${response.out}
+      user: root
+    - cmd[${this.nodeId}]: ${globals.jcm} installNodeCert ${response.out}
       user: root
 
   detectProtocol:
