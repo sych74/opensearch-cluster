@@ -243,7 +243,7 @@ actions:
         sed -ci -e 's/^discovery.seed_hosts:.*/discovery.seed_hosts: ["${nodes.nosqldb.master.address}"]/g' ${globals.oSearchConfig};
       user: root
     - forEach(osnode:nodes.nosqldb):
-      - cmd[nosqldb]: |-
+      - cmd[${@osnode.id}]: |-
           sed -ci -e 's/node.name:.*/node.name: node${@osnode.id}/g' ${globals.oSearchConfig};
         user: root
         sayYes: false
