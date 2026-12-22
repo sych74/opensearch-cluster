@@ -351,6 +351,8 @@ actions:
             - setGlobals:
                 reissueCA: true
     - if ('${globals.reissueCA}' == 'true'):
+      # all nodes restart at once: nodes on the old and the new CA do not trust each other, so no rolling restart
+      - log: 'Cluster CA (${globals.clusterCA}) is missing or not shared by all nodes: re-issuing it and restarting nosqldb'
       - reissueClusterCA
       - api[nosqldb]: environment.control.RestartNodesByGroup
 

@@ -2,14 +2,15 @@
 # Generates shared per-cluster TLS material (CA, node and admin certificates) to replace
 # the per-container certificates of generate-certs.sh on the OpenSearch cluster nodes.
 #
-# Runs from auto-clustering/auto-cluster.jps as "jcm <command>". Only the master node keeps
-# the CA key. Cluster nodes must keep a shared CA.
+# Runs from auto-clustering/auto-cluster.jps as "jcm <command>". All nodes of a cluster trust
+# one CA; only the master node keeps its key and signs the certificates of the other nodes.
 #   createClusterCA              master: CA, node and admin certificates, unique salt
 #   createNodeCsr                node:   node key, prints its CSR (base64)
 #   signNodeCsr <nodeId> <csr>   master: prints the node certificate, CA and salt (base64, '.' separated)
 #   installNodeCert <bundle>     node:   installs the output of signNodeCsr
 #   checkClusterCA               master: prints the CA fingerprint, or 'none' without a usable CA key
 #   checkNodeCA <fingerprint>    node:   prints 'true' if the node trusts the CA of checkClusterCA
+#                                        and its certificate matches its key
 
 set -euo pipefail
 
@@ -102,9 +103,15 @@ signNodeCsr() {
         exit 1
     fi
 
+    # the node certificate does not outlive the CA
+    CA_END="$(date -d "$(openssl x509 -in root-ca.pem -noout -enddate | cut -d= -f2)" +%s)"
+    CA_DAYS=$(( (CA_END - $(date +%s)) / 86400 ))
+    [ "$CA_DAYS" -ge 1 ] || { echo "Cluster CA $CONF_DIR/root-ca.pem expires in less than a day" >&2; exit 1; }
+    NODE_DAYS=$(( CA_DAYS < DAYS ? CA_DAYS : DAYS ))
+
     # RID:1.2.3.4.5.5 marks the certificate as a node certificate for the security plugin
     printf 'subjectAltName=%s\nextendedKeyUsage=serverAuth,clientAuth\n' "DNS:$HOST,DNS:localhost,IP:127.0.0.1,RID:1.2.3.4.5.5" > "$TMP/esnode.ext"
-    openssl x509 -req -sha256 -days "$DAYS" -in "$TMP/esnode.csr" -extfile "$TMP/esnode.ext" \
+    openssl x509 -req -sha256 -days "$NODE_DAYS" -in "$TMP/esnode.csr" -extfile "$TMP/esnode.ext" \
         -CA "$TMP/root-ca.pem" -CAkey "$TMP/ca-key.pem" -CAcreateserial -out "$TMP/esnode.pem"
 
     # the cluster shares the master's salt; base64 never contains '.', so it separates the values safely
@@ -159,9 +166,11 @@ checkClusterCA() {
 
 # $1 - CA fingerprint from checkClusterCA; runs on a node other than the master
 checkNodeCA() {
-    # the node trusts the cluster CA and its certificate is signed by it
+    # the node trusts the cluster CA, its certificate is signed by it and matches the node key
+    # (an interrupted installNodeCert can leave a certificate and a key that do not match)
     FINGERPRINT="$(openssl x509 -in root-ca.pem -noout -fingerprint -sha256 2>/dev/null || true)"
-    if [ "${FINGERPRINT#*=}" == "$1" ] && openssl verify -CAfile root-ca.pem esnode.pem >/dev/null 2>&1; then
+    if [ "${FINGERPRINT#*=}" == "$1" ] && openssl verify -CAfile root-ca.pem esnode.pem >/dev/null 2>&1 &&
+        [[ "$(openssl x509 -in esnode.pem -noout -pubkey 2>/dev/null)" == "$(openssl pkey -in esnode-key.pem -pubout 2>/dev/null)" ]]; then
         echo true
     else
         echo false
